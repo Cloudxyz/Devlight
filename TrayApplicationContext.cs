@@ -25,7 +25,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         if (SynchronizationContext.Current is not WindowsFormsSynchronizationContext)
             SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
         _settings = _store.Load();
-        _restorer = new BrightnessRestorer(_monitors.ApplyAsync);
+        _restorer = new BrightnessRestorer(_monitors.ApplyAsync, checkAvailability: _monitors.CheckAvailabilityAsync);
         using var resource = typeof(Program).Assembly.GetManifestResourceStream("Devlight.Assets.DevLight.ico")!;
         _icon = new Icon(resource);
         _tray = new NotifyIcon { Icon = _icon, Text = "Devlight", ContextMenuStrip = _menu, Visible = true };
@@ -40,19 +40,19 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _displayEvents = new DisplayEventWindow();
         _displayEvents.AvailabilityChanged += RestoreBrightness;
         // Defer first-run UI until the Windows message loop is running.
-        Application.Idle += FirstIdle;
+        if (_settings.IsValid) _restorer.Restore(_settings, "startup");
+        else Application.Idle += FirstIdle;
     }
 
     private void FirstIdle(object? sender, EventArgs e)
     {
         Application.Idle -= FirstIdle;
         if (!_settings.IsValid) ShowSettings();
-        else RestoreBrightness();
     }
 
-    private void RestoreBrightness()
+    private void RestoreBrightness(string trigger)
     {
-        if (!_exiting) _restorer.Restore(_settings);
+        if (!_exiting) _restorer.Restore(_settings, trigger);
     }
 
     private void ShowSettings()
@@ -78,7 +78,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
                 || _settings.Brightness != settings.Brightness;
             _settings = settings;
             _start.Checked = settings.StartWithWindows;
-            if (targetChanged) RestoreBrightness();
+            if (targetChanged) _restorer.Restore(settings, "Settings saved");
             return true;
         }
         catch (Exception exception)

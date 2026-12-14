@@ -24,27 +24,49 @@ internal sealed class MonitorService
     internal Task<List<MonitorChoice>> DiscoverAsync() => RunAsync(() =>
     {
         using var snapshot = Capture();
+        LogEnumeration(snapshot, "Settings");
         return snapshot.Monitors.Select(m =>
         {
             if (m.Handle is null) return new MonitorChoice(m.Identity, m.Name, false, m.Problem ?? "Physical monitor handle unavailable");
-            bool supported = TryBrightness(m.Handle.Value, out _, out _, out string? problem, queryCapabilities: true);
+            bool supported = TryBrightness(m.Handle.Value, out _, out _, out _, out string? problem, queryCapabilities: true);
             return new MonitorChoice(m.Identity, m.Name, supported, problem);
         }).ToList();
     });
 
-    internal Task ApplyAsync(AppSettings settings, CancellationToken cancellationToken = default) => RunAsync(() =>
+    internal Task ApplyAsync(AppSettings settings, CancellationToken cancellationToken = default) =>
+        InspectTargetAsync(settings, restore: true, cancellationToken);
+
+    internal Task CheckAvailabilityAsync(AppSettings settings, CancellationToken cancellationToken) =>
+        InspectTargetAsync(settings, restore: false, cancellationToken);
+
+    private Task InspectTargetAsync(AppSettings settings, bool restore, CancellationToken cancellationToken) => RunAsync(() =>
     {
-        using var snapshot = Capture();
+        using var snapshot = Capture(restore ? null : settings.MonitorIdentity);
         var matches = snapshot.Monitors.Where(m => MonitorIdentity.Matches(settings.MonitorIdentity!, m.Identity)).ToList();
+        if (restore || matches.Count != 1 || matches[0].Handle is null)
+        {
+            LogEnumeration(snapshot, restore ? "Restore" : "Availability check");
+            RecoveryLog.Write($"Saved interface {settings.MonitorIdentity}: {matches.Count} exact match(es).");
+        }
         if (matches.Count == 0)
             throw new InvalidOperationException("Your saved monitor is unavailable. Wake or reconnect it, or select it in Settings.");
         if (matches.Count != 1 || matches[0].Handle is null)
             throw new InvalidOperationException(matches.FirstOrDefault()?.Problem ?? "This monitor cannot be identified safely. Open Settings.");
         var monitor = matches[0];
-        if (!TryBrightness(monitor.Handle!.Value, out uint min, out uint max, out string? problem))
-            throw new InvalidOperationException($"{monitor.Name}: {problem}. Wake the monitor and enable DDC/CI in its OSD.");
         cancellationToken.ThrowIfCancellationRequested();
-        if (!NativeMethods.SetMonitorBrightness(monitor.Handle.Value, ToNativeBrightness(settings.Brightness, min, max)))
+        if (!TryBrightness(monitor.Handle!.Value, out uint min, out uint current, out uint max, out string? problem))
+            throw new InvalidOperationException($"{monitor.Name}: {problem}. Wake the monitor and enable DDC/CI in its OSD.");
+        if (!restore) return true;
+
+        // Check the association again after the DDC/CI read, which can span a topology change.
+        var devices = GetActiveDevices(monitor.LogicalHandle, out _);
+        if (devices.Count != 1 || !MonitorIdentity.Matches(monitor.Identity, devices[0].Identity))
+            throw new InvalidOperationException("Monitor identity changed during restoration. Try again.");
+        uint target = ToNativeBrightness(settings.Brightness, min, max);
+        if (current == target) return true;
+
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!NativeMethods.SetMonitorBrightness(monitor.Handle.Value, target))
         {
             LogNative("SetMonitorBrightness");
             throw new InvalidOperationException("The monitor did not accept brightness. Wake it, check DDC/CI, and try again.");
@@ -77,7 +99,8 @@ internal sealed class MonitorService
         _gate.Release();
     }
 
-    private static bool TryBrightness(IntPtr handle, out uint min, out uint max, out string? problem, bool queryCapabilities = false)
+    private static bool TryBrightness(IntPtr handle, out uint min, out uint current, out uint max,
+        out string? problem, bool queryCapabilities = false)
     {
         // Some monitors misreport capability bits. A successful brightness read is definitive.
         // Capability requests can be slow; reserve them for Settings discovery.
@@ -86,7 +109,7 @@ internal sealed class MonitorService
             if (!NativeMethods.GetMonitorCapabilities(handle, out uint caps, out _)) LogNative("GetMonitorCapabilities");
             else Debug.WriteLine($"Monitor capabilities: 0x{caps:X}");
         }
-        if (!NativeMethods.GetMonitorBrightness(handle, out min, out _, out max))
+        if (!NativeMethods.GetMonitorBrightness(handle, out min, out current, out max))
         {
             LogNative("GetMonitorBrightness");
             problem = "Brightness unavailable (DDC/CI disabled, unsupported, or asleep)";
@@ -96,7 +119,7 @@ internal sealed class MonitorService
         return problem is null;
     }
 
-    private sealed record Candidate(string Identity, string Name, IntPtr? Handle, string? Problem);
+    private sealed record Candidate(string Identity, string Name, IntPtr? Handle, string? Problem, IntPtr LogicalHandle = default);
 
     private sealed class Snapshot : IDisposable
     {
@@ -113,12 +136,12 @@ internal sealed class MonitorService
         }
     }
 
-    private static Snapshot Capture()
+    private static Snapshot Capture(string? probeIdentity = null)
     {
         var snapshot = new Snapshot();
         try
         {
-            var friendlyNames = GetFriendlyNames();
+            var friendlyNames = probeIdentity is null ? GetFriendlyNames() : null;
             // Collect logical handles first: managed exceptions must never escape a native callback.
             var logical = new List<IntPtr>();
             NativeMethods.MonitorCallback callback = (IntPtr h, IntPtr dc, ref NativeMethods.Rect rect, IntPtr data) =>
@@ -127,16 +150,9 @@ internal sealed class MonitorService
                 throw NativeError("Windows could not enumerate monitors.");
             foreach (var handle in logical)
             {
-                var info = new NativeMethods.MonitorInfo { Size = (uint)Marshal.SizeOf<NativeMethods.MonitorInfo>() };
-                if (!NativeMethods.GetMonitorInfo(handle, ref info))
-                    throw NativeError("Windows could not read monitor information. Try again.");
-                var devices = new List<NativeMethods.DisplayDevice>();
-                for (uint i = 0; ; i++)
-                {
-                    var device = new NativeMethods.DisplayDevice { Size = (uint)Marshal.SizeOf<NativeMethods.DisplayDevice>() };
-                    if (!NativeMethods.EnumDisplayDevices(info.Device, i, ref device, 1)) break;
-                    if ((device.Flags & 1) != 0) devices.Add(device);
-                }
+                var devices = GetActiveDevices(handle, out string display);
+                if (probeIdentity is not null && !devices.Any(device => MonitorIdentity.Matches(probeIdentity, device.Identity)))
+                    continue;
                 if (!NativeMethods.GetNumberOfPhysicalMonitorsFromHMONITOR(handle, out uint count))
                 {
                     LogNative("GetNumberOfPhysicalMonitorsFromHMONITOR");
@@ -165,14 +181,35 @@ internal sealed class MonitorService
                     continue;
                 }
                 var selected = devices[0];
-                string name = friendlyNames.GetValueOrDefault(selected.Identity)
+                string name = friendlyNames?.GetValueOrDefault(selected.Identity)
                     ?? (string.IsNullOrWhiteSpace(physical[0].Description) ? selected.Description : physical[0].Description);
-                snapshot.Monitors.Add(new Candidate(selected.Identity, $"{name} ({info.Device})", physical[0].Handle, null));
+                snapshot.Monitors.Add(new Candidate(selected.Identity, $"{name} ({display})", physical[0].Handle, null, handle));
             }
             return snapshot;
         }
         catch { snapshot.Dispose(); throw; }
     }
+
+    private static List<NativeMethods.DisplayDevice> GetActiveDevices(IntPtr logicalHandle, out string display)
+    {
+        var info = new NativeMethods.MonitorInfo { Size = (uint)Marshal.SizeOf<NativeMethods.MonitorInfo>() };
+        if (!NativeMethods.GetMonitorInfo(logicalHandle, ref info))
+            throw NativeError("Windows could not read monitor information. Try again.");
+
+        display = info.Device;
+        var devices = new List<NativeMethods.DisplayDevice>();
+        for (uint i = 0; ; i++)
+        {
+            var device = new NativeMethods.DisplayDevice { Size = (uint)Marshal.SizeOf<NativeMethods.DisplayDevice>() };
+            if (!NativeMethods.EnumDisplayDevices(display, i, ref device, 1)) break;
+            if ((device.Flags & 1) != 0) devices.Add(device);
+        }
+        return devices;
+    }
+
+    private static void LogEnumeration(Snapshot snapshot, string operation) => RecoveryLog.Write(
+        $"{operation} enumerated {snapshot.Monitors.Count} monitor candidate(s): " +
+        string.Join(", ", snapshot.Monitors.Take(16).Select(m => $"{m.Identity} [{m.Problem ?? "handle acquired"}]")));
 
     private static void AddUnavailable(Snapshot snapshot, List<NativeMethods.DisplayDevice> devices, string problem)
     {
@@ -220,5 +257,9 @@ internal sealed class MonitorService
         return new InvalidOperationException(message);
     }
 
-    private static void LogNative(string operation) => Debug.WriteLine($"{operation}: {new Win32Exception(Marshal.GetLastWin32Error())}");
+    private static void LogNative(string operation)
+    {
+        int error = Marshal.GetLastWin32Error();
+        RecoveryLog.Write($"{operation}: 0x{error:X8} {new Win32Exception(error).Message}");
+    }
 }

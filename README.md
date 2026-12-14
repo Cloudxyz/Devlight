@@ -1,6 +1,6 @@
 # Devlight
 
-Devlight is a small Windows tray application. Select one physical monitor and a target brightness once. Devlight restores that brightness automatically at launch, after resume, and when Windows reports display or monitor availability changes. Left-click the sun icon to apply it manually at any time.
+Devlight is a small Windows tray application. Select one physical monitor and a target brightness once. Devlight restores that brightness automatically at launch, after resume or session unlock, and when the saved monitor reconnects. Left-click the sun icon to apply it manually at any time.
 
 ## Requirements and use
 
@@ -13,13 +13,13 @@ Launch `Devlight.exe`. On first run, Settings opens automatically. Select a comp
 - **Start with Windows:** toggle the current user's startup registration, without administrator rights.
 - **Exit:** release resources and remove the tray icon. A second instance exits immediately.
 
-Settings are stored at `%LOCALAPPDATA%\Devlight\settings.json` with an atomic replacement. Missing or invalid settings reopen Settings. Manual hardware failures show a concise tray notification; automatic failures stay silent and never open Settings. Diagnostic exceptions/native errors are available in debugger output. If Windows notifications are disabled, those tray notifications may be hidden.
+Settings are stored at `%LOCALAPPDATA%\Devlight\settings.json` with an atomic replacement. Missing or invalid settings reopen Settings. Manual hardware failures show a concise tray notification. Automatic failures stay silent and keep the saved settings. Recovery diagnostics are written to `%LOCALAPPDATA%\Devlight\recovery.log`, with one rotated copy (`recovery.log.1`) and a 64 KiB limit per file.
 
-Automatic restoration makes one immediate attempt and, only on failure, retries after waits of 2, 3, 5, 10, 20 and 20 seconds (roughly one minute, plus native request time). It stops immediately after success or after seven attempts. Startup through **Start with Windows** uses the same sequence, allowing the monitor time to become ready after login.
+Automatic restoration starts immediately. On failure it retries after 2, 3, 5, 10, 20, 40 and then 60 seconds between attempts until it succeeds. Each attempt re-enumerates monitors and obtains fresh physical handles. Startup through **Start with Windows** uses the same recovery path after login.
 
-A hidden native window receives system resume, display configuration, monitor interface arrival/removal, device topology and session display-on notifications. Bursts for the same target join one sequence. Manual clicks and changed Settings replace pending work; native operations never overlap. Exit cancels delayed retries and waits for in-progress native handles to be released. There is no continuous availability polling while healthy or after retry exhaustion.
+A hidden native window receives system resume, session logon/unlock, display configuration, monitor interface arrival/removal, device topology and session display-on notifications. Bursts for the same target wake the same recovery worker. Manual clicks and changed Settings replace pending work. Exit cancels waits and drains in-progress native work before releasing the tray icon.
 
-Some monitors' physical power buttons produce no Windows event while the PC remains awake. If such a monitor wakes within the retry window, a later attempt restores brightness. After that window, another Windows display/power event or a manual tray click is required; Devlight cannot detect an unreported physical wake without ongoing polling.
+After success, a read-only check of the saved monitor runs once a minute during quiet periods. If the monitor becomes unavailable without a Windows notification, recovery resumes. Brightness is written only when restoration is needed and the monitor reports a different value. An interruption that starts and ends between checks without a Windows notification can go undetected.
 
 Startup uses only `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Devlight`. Keep the executable in a stable folder. Enabling the option or saving Settings again refreshes its path after a move. Exit does not disable startup.
 
@@ -46,6 +46,6 @@ dotnet run --project Validation\Devlight.Validation.csproj -c Release
 
 The dependency-free validation executable checks settings recovery and round trips, percentage translation, identity matching and real Windows monitor discovery. With `--desktop`, it also runs UI lifecycle and per-user startup checks, temporarily backing up/restoring Devlight's configuration and startup entry. Run validation only while Devlight is closed. `--hardware` additionally changes the first compatible monitor's brightness through the tray left-click handler, reads it back, then restores its original brightness. `--process artifacts\publish\win-x64\Devlight.exe` checks the published executable's first run, taskbar exclusion, single instance and tray-only restart. See `VALIDATION.md` for this machine's actual results.
 
-Restoration tests run by default and cover delayed readiness, retry exhaustion, event coalescing, manual/settings replacement and shutdown cancellation. `--auto-hardware` adds physical readback checks for startup, simulated resume/display/reconnect messages and Settings Save. Combine it with `--process artifacts\publish\win-x64\Devlight.exe` to check actual portable startup restoration. Configuration, startup registration and tested hardware brightness are restored after validation. Simulated events do not replace manual sleep/hibernate/reconnect testing.
+Restoration checks run by default and cover delayed readiness, continued retries without notifications, event coalescing, manual/settings replacement and shutdown cancellation. `--auto-hardware` adds physical readback checks for startup, simulated resume/display/reconnect messages and Settings Save. Combine it with `--process artifacts\publish\win-x64\Devlight.exe` to check actual portable startup restoration. Configuration, startup registration and tested hardware brightness are restored after validation. Simulated events do not replace manual sleep/hibernate/reconnect testing.
 
 Native API references: [monitor configuration](https://learn.microsoft.com/en-us/windows/win32/api/_monitor/), [monitor interface identity](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-enumdisplaydevicesw).

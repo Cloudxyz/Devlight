@@ -21,18 +21,17 @@ internal static partial class Validation
         Complete(delayedSuccess.StopAsync());
 
         calls = 0;
-        var exhausted = new BrightnessRestorer((_, _) =>
+        var unavailable = new BrightnessRestorer((_, _) =>
         {
             Interlocked.Increment(ref calls);
             return Task.FromException(new InvalidOperationException("Disconnected"));
         }, [TimeSpan.Zero, TimeSpan.FromMilliseconds(10), TimeSpan.FromMilliseconds(10)]);
-        exhausted.Restore(settings);
-        PumpUntil(() => Volatile.Read(ref calls) == 3);
-        Thread.Sleep(50);
-        Check(calls == 3, "unavailable monitor exhausts bounded retries without notifications");
-        try { Complete(exhausted.ApplyManualAsync(settings)); throw new Exception("Expected manual failure"); }
+        unavailable.Restore(settings);
+        PumpUntil(() => Volatile.Read(ref calls) > 3);
+        Check(calls > 3, "unavailable monitor keeps retrying at the delay cap without notifications");
+        try { Complete(unavailable.ApplyManualAsync(settings)); throw new Exception("Expected manual failure"); }
         catch (InvalidOperationException) { Check(true, "manual errors propagate through the shared operation"); }
-        Complete(exhausted.StopAsync());
+        Complete(unavailable.StopAsync());
 
         calls = 0;
         int active = 0, maximum = 0;
@@ -92,7 +91,7 @@ internal static partial class Validation
         Check(Field<IntPtr>(events, "_powerRegistration") != IntPtr.Zero
             && Field<IntPtr>(events, "_deviceRegistration") != IntPtr.Zero, "Windows power/monitor notification registrations succeed");
         int received = 0;
-        events.AvailabilityChanged += () => received++;
+        events.AvailabilityChanged += _ => received++;
         SendMessage(events.Handle, 0x007E, IntPtr.Zero, IntPtr.Zero);
         SendMessage(events.Handle, 0x0218, new IntPtr(0x12), IntPtr.Zero);
         SendMonitorArrival(events);
